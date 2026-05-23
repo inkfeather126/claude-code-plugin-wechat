@@ -2,9 +2,4 @@
 /dist
 /build
 /coverage
-/dist
-/build
-/coverage
-/dist
-/build
-/coverage
+.DS_Store
