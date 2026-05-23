@@ -14,7 +14,10 @@
     "login": "bun run dist/cli.js login",
     "logout": "bun run dist/cli.js logout",
     "status": "bun run dist/cli.js status",
-    "allow": "bun run dist/cli.js allow"
+    "discover": "bun run dist/cli.js discover",
+    "allow": "bun run dist/cli.js allow",
+    "deny": "bun run dist/cli.js deny",
+    "allowlist": "bun run dist/cli.js allowlist"
   },
   "keywords": [
     "wechat",

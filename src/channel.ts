@@ -36,6 +36,7 @@ const CREDENTIALS_DIR = path.join(
   "wechat",
 );
 const CREDENTIALS_FILE = path.join(CREDENTIALS_DIR, "account.json");
+const ALLOWLIST_FILE = path.join(CREDENTIALS_DIR, "allowlist.json");
 
 const LONG_POLL_TIMEOUT_MS = 35_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
@@ -79,6 +80,53 @@ function saveCredentials(data: AccountData): void {
   } catch {
     // best-effort
   }
+}
+
+// ── Sender Allowlist (deny-by-default) ──────────────────────────────────────
+
+interface AllowlistData {
+  allowed: string[];
+}
+
+function loadAllowlist(): string[] {
+  try {
+    if (!fs.existsSync(ALLOWLIST_FILE)) return [];
+    const data = JSON.parse(
+      fs.readFileSync(ALLOWLIST_FILE, "utf-8"),
+    ) as AllowlistData;
+    return Array.isArray(data.allowed) ? data.allowed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAllowlist(allowed: string[]): void {
+  fs.mkdirSync(CREDENTIALS_DIR, { recursive: true });
+  fs.writeFileSync(
+    ALLOWLIST_FILE,
+    JSON.stringify({ allowed }, null, 2),
+    "utf-8",
+  );
+  try {
+    fs.chmodSync(ALLOWLIST_FILE, 0o600);
+  } catch {
+    // best-effort
+  }
+}
+
+function addAllowed(senderId: string): string[] {
+  const allowed = loadAllowlist();
+  if (!allowed.includes(senderId)) {
+    saveAllowlist([...allowed, senderId]);
+    return [...allowed, senderId];
+  }
+  return allowed;
+}
+
+function removeAllowed(senderId: string): string[] {
+  const next = loadAllowlist().filter((id) => id !== senderId);
+  saveAllowlist(next);
+  return next;
 }
 
 // ── WeChat ilink API ─────────────────────────────────────────────────────────
@@ -494,6 +542,17 @@ async function startPolling(account: AccountData): Promise<never> {
   let getUpdatesBuf = "";
   let consecutiveFailures = 0;
 
+  // Deny-by-default sender allowlist. Loaded once at startup; add senders with
+  // `wechat-channel allow <id>` then restart. Empty list => all messages dropped.
+  const allowlist = loadAllowlist();
+  if (allowlist.length === 0) {
+    log(
+      "⚠️ 发件人白名单为空 → 拒绝所有消息。先用 `bun run discover` 找到你的 sender_id，再 `bun run allow <id>`，然后重启。",
+    );
+  } else {
+    log(`发件人白名单已加载: ${allowlist.length} 个`);
+  }
+
   // Load cached sync buf if available
   const syncBufFile = path.join(CREDENTIALS_DIR, "sync_buf.txt");
   try {
@@ -554,6 +613,14 @@ async function startPolling(account: AccountData): Promise<never> {
 
         const senderId = msg.from_user_id ?? "unknown";
 
+        // Deny-by-default: drop messages from senders not on the allowlist.
+        if (!allowlist.includes(senderId)) {
+          log(
+            `忽略未授权发件人: ${senderId}（如需放行: bun run allow ${senderId} 后重启）`,
+          );
+          continue;
+        }
+
         // Cache context token for reply
         if (msg.context_token) {
           cacheContextToken(senderId, msg.context_token);
@@ -580,6 +647,37 @@ async function startPolling(account: AccountData): Promise<never> {
       } else {
         await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
       }
+    }
+  }
+}
+
+// ── Discover (find your sender_id) ──────────────────────────────────────────
+
+async function discoverSenders(): Promise<never> {
+  const account = loadCredentials();
+  if (!account) {
+    logError("未登录，请先运行 `bun run login`");
+    process.exit(1);
+  }
+  log(
+    "发现模式：在微信里给 bot 发一条消息，这里会打印你的 sender_id。按 Ctrl+C 退出。",
+  );
+  let getUpdatesBuf = "";
+  while (true) {
+    try {
+      const resp = await getUpdates(account.baseUrl, account.token, getUpdatesBuf);
+      if (resp.get_updates_buf) getUpdatesBuf = resp.get_updates_buf;
+      for (const msg of resp.msgs ?? []) {
+        if (msg.message_type !== MSG_TYPE_USER) continue;
+        const senderId = msg.from_user_id ?? "unknown";
+        const text = extractTextFromMessage(msg);
+        process.stdout.write(
+          `\nsender_id: ${senderId}\n  内容: ${text}\n  放行: bun run allow ${senderId}\n`,
+        );
+      }
+    } catch (err) {
+      logError(`discover 轮询异常: ${String(err)}`);
+      await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
     }
   }
 }
@@ -611,9 +709,21 @@ async function main(): Promise<void> {
   await startPolling(account);
 }
 
-main().catch((err) => {
-  logError(`Fatal: ${String(err)}`);
-  process.exit(1);
-});
+// Only auto-run when launched directly (e.g. as the MCP server via `bun channel.js`).
+// When imported by cli.ts, the entry guard prevents the polling loop from starting.
+if (import.meta.main) {
+  main().catch((err) => {
+    logError(`Fatal: ${String(err)}`);
+    process.exit(1);
+  });
+}
 
-export { main, doQRLogin, loadCredentials };
+export {
+  main,
+  doQRLogin,
+  loadCredentials,
+  loadAllowlist,
+  addAllowed,
+  removeAllowed,
+  discoverSenders,
+};

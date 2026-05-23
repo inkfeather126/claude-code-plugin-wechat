@@ -2,7 +2,7 @@
   "mcpServers": {
     "wechat": {
       "command": "bun",
-      "args": ["/Users/ayu/Desktop/claude-code-plugin-wechat/dist/channel.js"]
+      "args": ["/Users/inkfeather/AI_Plugins/claude-code-plugin-wechat/dist/channel.js"]
     }
   }
 }

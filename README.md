@@ -2,6 +2,17 @@
 
 基于官方 WeChat ClawBot ilink API 的 Claude Code Channel 插件，允许你通过微信远程控制 Claude Code 会话。
 
+> ## ⚠️ Hardened Fork — 安装/使用前必读
+>
+> 本仓库是基于原项目的加固版，已经踩过若干坑，主要差异：
+>
+> 1. **发件人白名单是真的 deny-by-default**：原版只在文案里宣传 "支持白名单"，代码里**没实现**。本 fork 在 `channel.ts` 加了真正的过滤——**没放行就收不到任何消息**。配套新增 CLI：`discover` / `allow <id>` / `deny <id>` / `allowlist`。
+> 2. **Channels feature 被 Anthropic 服务端门控**：启用条件是 GrowthBook flag `tengu_harbor = true`。客户端**任何方式都旁路不了**——`channelsEnabled` / `--managed-settings` 都开不了，因为求值顺序上它们在 `tengu_harbor` **之后**。如果 `~/Library/Caches/claude-cli-nodejs/<project>/mcp-logs-wechat/*.jsonl` 里出现 `Channel notifications skipped: channels feature is not currently available`，说明你账号没被加进 research preview，**本插件收不到入站消息**，需要联系 Anthropic 开启。
+> 3. **现代注册方式**：用 `claude mcp add wechat -- bun .../dist/channel.js` 代替手写 `~/.config/claude/mcp.json`。两种都还能用，前者更省事且可被 `claude mcp list/remove` 管理。
+> 4. **启动 flag 用空格分隔**：`--dangerously-load-development-channels server:wechat`（二进制里签名是变长位置参数 `<servers...>`，`=` 形式不一定识别）。
+> 5. **微信侧**：ClawBot 现在 iOS 与**安卓**（灰度推送后）都支持，不再是 iOS-only。
+> 6. **代码修复**：原 `channel.ts` 顶层无条件调用 `main()`，导致 `cli.ts` 静态 import 时会误启动轮询。本 fork 用 `import.meta.main` 守卫修掉了——维护时**不要回退**。
+
 ## 目录
 
 - [环境要求](#环境要求)
@@ -105,42 +116,47 @@ bun run login
 - 扫码后需要在微信中确认登录
 - 登录成功后凭据会自动保存
 
-### 步骤 5: 配置 MCP
+### 步骤 5: 注册 MCP Server（推荐 `claude mcp add`）
 
-获取当前项目路径：
-
-```bash
-pwd
-# 输出示例: /Users/ayu/Desktop/claude-code-plugin-wechat
-```
-
-创建或编辑 `~/.config/claude/mcp.json`：
+**首选方式** —— 在你想接收微信消息的项目目录里跑：
 
 ```bash
-# 创建目录（如果不存在）
-mkdir -p ~/.config/claude
-
-# 编辑配置文件
-nano ~/.config/claude/mcp.json
+cd /path/to/your/project    # 你要在哪个目录下用微信，就 cd 到哪个目录
+claude mcp add wechat -- bun /absolute/path/to/claude-code-plugin-wechat/dist/channel.js
 ```
 
-添加以下配置（**注意**：将路径替换为你的实际路径）：
+写入位置：`~/.claude.json` 的 `projects.<该目录>.mcpServers.wechat`（local scope，**只在这个目录生效**）。
+
+**scope 选择**：
+- 默认 `local`：绑当前目录，最安全/可控（推荐）。换目录可用 `claude mcp remove wechat` 后到新目录再 add。
+- `-s user`：全局生效，但**每个 claude 会话都会拉起 channel.js 做长轮询**，多开会话 = 多个 poller 一起跑，不推荐。
+
+**验证**：
+
+```bash
+claude mcp list           # 应能看到 wechat ✓ Connected
+claude mcp get wechat     # 看详情、绑在哪个 project
+```
+
+<details>
+<summary>备选：手写配置文件方式（旧法）</summary>
+
+也可以创建 `~/.config/claude/mcp.json`：
 
 ```json
 {
   "mcpServers": {
     "wechat": {
       "command": "bun",
-      "args": ["/Users/ayu/Desktop/claude-code-plugin-wechat/dist/channel.js"]
+      "args": ["/absolute/path/to/claude-code-plugin-wechat/dist/channel.js"]
     }
   }
 }
 ```
 
-**重要提示**：
-- 路径必须是**绝对路径**
-- 文件名是 `channel.js`，不是 `cli.js`
-- JSON 格式必须正确（注意逗号和引号）
+注意：路径必须绝对路径；入口是 `channel.js`，不是 `cli.js`。
+
+</details>
 
 ### 步骤 6: 验证配置
 
@@ -160,18 +176,43 @@ bun run status
    保存时间: 2026-03-22T...
 ```
 
-### 步骤 7: 启动 Claude Code
+### 步骤 7: 配置白名单（必做，否则收不到消息）
 
-使用 Channel 参数启动 Claude Code：
+本 fork 是 **deny-by-default**：白名单为空时**所有入站消息都会被丢弃**。必须先发现并放行你自己的 `sender_id`：
 
 ```bash
-claude --dangerously-load-development-channels=server:wechat
+# 1) 发现你的 sender_id
+bun run discover
+#  → 在微信里给 bot 发一条消息，终端会打印:
+#     sender_id: o9xxxxxxxx@im.wechat
+#     放行: bun run allow o9xxxxxxxx@im.wechat
+#  → 按 Ctrl+C 退出
+
+# 2) 放行
+bun run allow o9xxxxxxxx@im.wechat
+
+# 3) 验证
+bun run allowlist
+#  → 应看到一条记录
+```
+
+白名单文件：`~/.claude/channels/wechat/allowlist.json`（权限 0600）。
+
+**提示**：白名单**只在 channel.js 启动时加载一次**。如果 channel 正在运行时改了白名单，要重启 claude session 才生效。
+
+### 步骤 8: 启动 Claude Code
+
+使用 Channel 参数启动 Claude Code（**注意空格分隔**）：
+
+```bash
+claude --dangerously-load-development-channels server:wechat
 ```
 
 **启动参数说明**：
 - `--dangerously-load-development-channels` - 加载开发中的 Channel
 - `server:wechat` - 加载 MCP 配置中名为 `wechat` 的服务器
 - `server:` 前缀是必需的，表示这是 MCP 服务器
+- 该 flag 在 `claude --help` 中**不可见**（hidden），但二进制里确实存在
 
 启动成功后，你会看到：
 
@@ -181,7 +222,7 @@ claude --dangerously-load-development-channels=server:wechat
 [wechat-channel] 开始监听微信消息...
 ```
 
-### 步骤 8: 测试连接
+### 步骤 9: 测试连接
 
 在微信中向机器人账号发送一条测试消息：
 
@@ -207,7 +248,22 @@ bun run login
 
 # 启动 Channel（默认）
 bun run start
+
+# ── 本 fork 新增：白名单管理 ──────────────────────────────
+# 发现你自己的 sender_id（给 bot 发条消息后会打印）
+bun run discover
+
+# 加入白名单
+bun run allow <sender_id>
+
+# 移出白名单
+bun run deny <sender_id>
+
+# 查看当前白名单
+bun run allowlist
 ```
+
+> **注意**：白名单变更需要**重启 Channel** 才生效（startup 时加载一次）。
 
 ### 与 Claude 对话
 
@@ -276,9 +332,11 @@ claude-code-plugin-wechat/
 
 | 文件 | 位置 | 说明 |
 |------|------|------|
-| **登录凭据** | `~/.claude/channels/wechat/account.json` | 存储 token 和账号信息 |
+| **登录凭据** | `~/.claude/channels/wechat/account.json` | 存储 token 和账号信息（0600） |
 | **同步状态** | `~/.claude/channels/wechat/sync_buf.txt` | 消息同步位置标记 |
-| **MCP 配置** | `~/.config/claude/mcp.json` | MCP 服务器配置 |
+| **发件人白名单** | `~/.claude/channels/wechat/allowlist.json` | 本 fork 新增，deny-by-default（0600） |
+| **MCP 注册（主）** | `~/.claude.json` 的 `projects.<dir>.mcpServers.wechat` | `claude mcp add` 写入此处 |
+| **MCP 配置（旧）** | `~/.config/claude/mcp.json` | 旧式手写配置位置 |
 
 ### 文件权限
 
@@ -342,6 +400,60 @@ await mcp.notification({
 
 ## 故障排除
 
+### 问题 0a: ⛔ 收到微信消息，但 Claude session 没反应（Channels 被门控）
+
+**症状**：`bun run discover` 能收到消息、`sync_buf.txt` 在更新，但 claude 会话里啥也不显示。
+
+**定位**：看 MCP 日志：
+
+```bash
+LOGDIR=~/Library/Caches/claude-cli-nodejs/$(pwd | sed 's|/|-|g')/mcp-logs-wechat
+tail -10 "$LOGDIR/$(ls -t $LOGDIR | head -1)"
+```
+
+如果看到这行 →
+
+```
+"Channel notifications skipped: channels feature is not currently available"
+```
+
+**根因**：Anthropic 服务端 GrowthBook flag `tengu_harbor` 在你账号上 = false。反编译 claude 二进制可见 gate 逻辑：
+
+```js
+function UoH(...) {
+  if (!_?.experimental?.["claude/channel"]) return {skip:"capability"};
+  if (Wq() !== "firstParty") return {skip:"provider"};
+  if (!fvH()) return {skip:"channels feature is not currently available"};  // ← tengu_harbor
+  if (_D6(K)) return {skip:"channels not enabled by org policy"};            // ← channelsEnabled
+  ...
+}
+function fvH(){ return f_("tengu_harbor", false) }
+```
+
+注意 `tengu_harbor` 检查**早于** `channelsEnabled`。客户端无法旁路 —— 设 `channelsEnabled: true`、传 `--managed-settings '{"channelsEnabled":true}'` 都没用。
+
+**解决**：
+- 等 Anthropic 把 channels research preview 推到你账号，或主动联系开通。
+- 临时绕路：把 `channel.ts` 改造成 **MCP 工具模式**——新增 `wechat_wait_for_message` 工具让 Claude 主动调用、靠 tool calls 取代 channel notifications。需要改代码。
+
+---
+
+### 问题 0b: 入站消息被静默丢弃（白名单未配置）
+
+**症状**：MCP 日志里频繁出现 `忽略未授权发件人: xxx@im.wechat`。
+
+**原因**：本 fork 是 **deny-by-default**，白名单为空时所有消息会被丢。
+
+**解决**：
+
+```bash
+bun run discover                    # 取得 sender_id
+bun run allow <sender_id>           # 放行
+# 然后重启 claude session（白名单仅启动时加载）
+```
+
+---
+
 ### 问题 1: 登录失败
 
 **症状**: 扫码后登录失败或超时
@@ -371,24 +483,31 @@ bun run login
 
 **解决方案**:
 
-检查启动命令是否正确：
+检查启动命令是否正确（**推荐空格分隔**）：
 
 ```bash
 # ❌ 错误 - 缺少 server: 前缀
-claude --dangerously-load-development-channels=wechat
+claude --dangerously-load-development-channels wechat
 
-# ✅ 正确 - 包含 server: 前缀
+# ⚠️  可能不识别 - 二进制里签名是变长位置参数 <servers...>，= 形式不稳
 claude --dangerously-load-development-channels=server:wechat
+
+# ✅ 正确
+claude --dangerously-load-development-channels server:wechat
 ```
 
-检查 MCP 配置：
+检查 MCP 注册（`claude mcp add` 方式）：
 
 ```bash
-# 查看配置
-cat ~/.config/claude/mcp.json
+claude mcp list                     # 应有 wechat ✓ Connected
+claude mcp get wechat               # 看 Command/Args 路径是否正确
+```
 
-# 确认路径正确且存在
-ls -la /Users/ayu/Desktop/claude-code-plugin-wechat/dist/channel.js
+或如果你用旧式 `mcp.json`：
+
+```bash
+cat ~/.config/claude/mcp.json
+ls -la /absolute/path/to/claude-code-plugin-wechat/dist/channel.js
 ```
 
 **注意事项**:
@@ -556,11 +675,15 @@ src/
 │   ├── 消息发送
 │   └── MCP 服务器实现
 │
-└── cli.ts          # CLI 工具 (100 行)
-    ├── login - 二维码登录
-    ├── logout - 登出清除凭据
-    ├── status - 查看登录状态
-    └── start - 启动 Channel
+└── cli.ts          # CLI 工具
+    ├── login     - 二维码登录
+    ├── logout    - 登出清除凭据
+    ├── status    - 查看登录状态
+    ├── start     - 启动 Channel
+    ├── discover  - 发现 sender_id（本 fork 新增）
+    ├── allow     - 加入白名单（本 fork 新增）
+    ├── deny      - 移出白名单（本 fork 新增）
+    └── allowlist - 查看白名单（本 fork 新增）
 ```
 
 ### 代码特点
@@ -609,15 +732,21 @@ A: 不建议。同一个微信账号只能在一个地方登录，多实例会�
 ### Q: 如何卸载？
 
 A: 执行以下步骤：
+
 ```bash
-# 1. 登出并清除凭据
+# 1. 撤掉 MCP 注册（cd 到当初 add 的目录）
+cd /path/where/you/added
+claude mcp remove wechat
+
+# 2. 登出并清除凭据 + 白名单 + 同步游标
 bun run logout
+rm -f ~/.claude/channels/wechat/allowlist.json
+rm -rf ~/.claude/channels/wechat       # 一次清干净
 
-# 2. 删除 MCP 配置
-# 编辑 ~/.config/claude/mcp.json，删除 wechat 部分
-
-# 3. 删除项目文件
+# 3. （可选）删除项目文件
 rm -rf /path/to/claude-code-plugin-wechat
+
+# 4. （如果用过旧式 mcp.json）编辑 ~/.config/claude/mcp.json，删除 wechat 部分
 ```
 
 ### Q: 支持哪些消息类型？
